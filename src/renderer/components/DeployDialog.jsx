@@ -44,7 +44,9 @@ export default function DeployDialog({ patchId, onClose, onDeployed }) {
   async function handleDeploy() {
     setStep('running')
     try {
-      const res = await window.api.invoke('deploy:execute', { patchId, fileIds: selected, restartTomcat: restart })
+      // Files ticked under "excluded → Re-deploy" are forced: they overwrite even newer files on the server
+      const forceFileIds = selected.filter(id => !data.deployable.some(f => f.id === id))
+      const res = await window.api.invoke('deploy:execute', { patchId, fileIds: selected, restartTomcat: restart, forceFileIds })
       setResults(res)
       setStep('done')
     } catch (e) {

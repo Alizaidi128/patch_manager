@@ -2,7 +2,7 @@
   [string]$FolderPath,   # Full path: "StoreName/Folder/Subfolder/..."
   [string]$SinceDate,
   [string]$ToDate = "",
-  [int]$MaxEmails = 100
+  [int]$MaxEmails = 300
 )
 
 # PS 5.1 stdout defaults to the system OEM code page (often Windows-1252).
@@ -76,10 +76,16 @@ try {
   $mailItems = $folder.Items
 }
 
+# Oldest first, so hitting MaxEmails always leaves the newest emails for the next run
+# instead of dropping an arbitrary subset.
+try { $mailItems.Sort("[ReceivedTime]", $false) } catch {}
+
 foreach ($mail in $mailItems) {
   if ($mail.Class -ne 43) { continue }
   if ($mail.ReceivedTime -lt $since) { continue }
   if ($mail.ReceivedTime -ge $toEnd) { continue }
+  # Emails without attachments are never imported — don't let them use up the MaxEmails budget.
+  if ($mail.Attachments.Count -eq 0) { continue }
 
   $attachments = @()
   foreach ($att in $mail.Attachments) {

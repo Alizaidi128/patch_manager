@@ -194,6 +194,19 @@ export default function PatchInbox({ app, onFetch, onMerge, onDeploy, refreshKey
     load()
   }
 
+  // "subject ~ date ~ folder number" — identifies a patch the way you see it in the inbox, instead of its DB id
+  function patchLabel(patchId) {
+    const p = patches.find(x => x.id === patchId)
+    if (!p) return `Patch ${patchId}`
+    const subject = (p.email_subject || '(no subject)').trim()
+    const d = p.email_date ? new Date(p.email_date) : null
+    const date = d && !isNaN(d)
+      ? d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+      : null
+    const folder = (p.local_folder || '').split(/[\\/]/).filter(Boolean).pop()
+    return [subject, date, folder ? `#${folder}` : null].filter(Boolean).join(' ~ ')
+  }
+
   async function handleDeploySelected() {
     if (!selected.size || deploying) return
     setBatchResult(null)
@@ -608,10 +621,10 @@ export default function PatchInbox({ app, onFetch, onMerge, onDeploy, refreshKey
           {batchResult.map((r, i) => (
             <span key={i} className={`batch-result-item ${r.error ? 'fail' : 'ok'}`}>
               {r.error
-                ? `✕ Patch ${r.patchId}: ${r.error}`
+                ? `✕ ${patchLabel(r.patchId)}: ${r.error}`
                 : r.skipped
-                  ? `— ${r.reason || `Patch ${r.patchId}: nothing to deploy`}`
-                  : `✓ Patch ${r.patchId} deployed`}
+                  ? `— ${patchLabel(r.patchId)}: ${r.reason || 'nothing to deploy'}`
+                  : `✓ ${patchLabel(r.patchId)} deployed`}
             </span>
           ))}
           <button className="btn btn-ghost btn-sm" onClick={() => { setBatchResult(null); setBatchScriptResults(null) }}>✕</button>

@@ -335,9 +335,9 @@ function registerHandlers() {
     return previewDeploy(patchId)
   }, ({ patchId }) => `patchId=${patchId}`)
 
-  handle('deploy:execute', async (_, { patchId, fileIds, restartTomcat }) => {
+  handle('deploy:execute', async (_, { patchId, fileIds, restartTomcat, forceFileIds }) => {
     const { executeDeploy } = require('../deploy/deployEngine')
-    return executeDeploy({ patchId, fileIds, restartTomcat })
+    return executeDeploy({ patchId, fileIds, restartTomcat, forceFileIds })
   }, ({ patchId, fileIds }) => `patchId=${patchId}  files=[${fileIds?.join(',')}]`)
 
   handle('deploy:mark-manual', async (_, { patchId, fileIds }) => {

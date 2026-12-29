@@ -6,8 +6,22 @@ const { updatePatchFile, updatePatch } = require('../db/queries')
 const { logDeployment } = require('../utils/logger')
 const { autoMerge }           = require('../merge/mergeEngine')
 const { restartTomcatRDP, restartTomcatSSH } = require('./warEngine')
+const { isNetworkPath, retrySync }   = require('../utils/netio')
 
 // ---- Helpers ----
+
+// Authenticate the app's UNC share with its stored credentials (no-op without credentials / UNC path).
+// Timeout keeps an unreachable server from freezing the UI.
+function authShare(app) {
+  if (!app || !app.server_user || !app.server_password) return
+  const root = app.smb_path || app.app_root_path || ''
+  const unc  = root.replace(/^(\\\\[^\\]+).*$/, '$1')
+  if (!isNetworkPath(unc)) return
+  require('child_process').spawnSync(
+    'net', ['use', unc, `/user:${app.server_user}`, app.server_password],
+    { stdio: 'pipe', timeout: 20000 }
+  )
+}
 
 function getContext(patchId) {
   const db    = getDb()
@@ -107,9 +121,24 @@ function resolveDestSFTP(file, app) {
 
 // ---- SMB deployment ----
 
-function backupAndCopySMB(src, dest) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true })
-  fs.copyFileSync(src, dest)
+function backupAndCopySMB(src, dest, reauth) {
+  const copy = () => {
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    fs.copyFileSync(src, dest)
+  }
+  if (!isNetworkPath(src) && !isNetworkPath(dest)) {
+    copy()
+    return null
+  }
+  // Over SMB a copy can fail transiently or land truncated: retry, re-authenticate, and verify size.
+  retrySync(() => {
+    copy()
+    if (fs.statSync(dest).size !== fs.statSync(src).size) {
+      const e = new Error(`Incomplete copy to ${dest}`)
+      e.code = 'EIO'
+      throw e
+    }
+  }, { onRetry: reauth })
   return null
 }
 
@@ -133,7 +162,7 @@ function deployGiasLocal(extractedDir, localRoot) {
 
 function deployFileSMB(file, app) {
   const dest = resolveDestSMB(file, app)
-  backupAndCopySMB(file.local_path, dest)
+  backupAndCopySMB(file.local_path, dest, () => authShare(app))
   return dest
 }
 
@@ -182,14 +211,21 @@ function giasDeployRoot(extractedDir, depth = 0) {
   return extractedDir
 }
 
-function deployGiasSMB(extractedDir, appRootPath) {
+// keepNewerThan: epoch ms of the patch email. A file already on the server with a newer mtime was updated
+// by a later patch, so copying this older one would roll it back — it is left alone and reported in `skipped`.
+function deployGiasSMB(extractedDir, appRootPath, reauth, { keepNewerThan = 0, skipped = [] } = {}) {
   const deployRoot = giasDeployRoot(extractedDir)
   const srcFiles = walkDir(deployRoot).filter(src => isAllowedGiasFile(path.relative(deployRoot, src)))
   const deployed = []
   for (const src of srcFiles) {
     const rel  = path.relative(deployRoot, src)
     const dest = path.join(appRootPath, rel)
-    backupAndCopySMB(src, dest)
+    if (keepNewerThan > 0) {
+      let destMtime = 0
+      try { destMtime = fs.statSync(dest).mtimeMs } catch {}
+      if (destMtime >= keepNewerThan) { skipped.push(rel); continue }
+    }
+    backupAndCopySMB(src, dest, reauth)
     deployed.push({ rel, dest })
   }
   return deployed
@@ -478,10 +514,22 @@ function previewDeploy(patchId, { batchPatchIds = [] } = {}) {
   return { deployable, nonDeployable, app, patch, tomcatAvailable, blockedBy: [], credentialHint }
 }
 
-async function executeDeploy({ patchId, fileIds, restartTomcat }) {
+// forceFileIds: files the user explicitly ticked "Re-deploy" for — those overwrite even newer server files.
+async function executeDeploy({ patchId, fileIds, restartTomcat, forceFileIds = [] }) {
   const { patch, app, files } = getContext(patchId)
   const selected = files.filter(f => fileIds.includes(f.id))
   const results  = []
+  const emailMs  = patch.email_date ? new Date(patch.email_date).getTime() : 0
+
+  // Deploy a GIAS archive to the share, keeping files a later patch already updated (unless forced).
+  const giasToShare = (f, extractedDir, root, reauth) => {
+    const skipped  = []
+    const deployed = deployGiasSMB(extractedDir, root, reauth, {
+      keepNewerThan: forceFileIds.includes(f.id) ? 0 : emailMs, skipped
+    })
+    const note = skipped.length ? `, ${skipped.length} kept (newer on server)` : ''
+    return { deployed, skipped, dest: `${root} (${deployed.length} files${note})` }
+  }
 
   if (app.deployment_mode === 'sftp') {
     // SFTP mode: patch files are copied locally into local_src_path (the WAR source folder).
@@ -515,12 +563,9 @@ async function executeDeploy({ patchId, fileIds, restartTomcat }) {
     }
 
   } else if (app.deployment_mode === 'rdp_assisted') {
-    // RDP-Assisted: deploy to UNC network path; try net use for auth first
-    if (app.server_user && app.server_password && (app.smb_path || app.app_root_path)) {
-      const unc    = (app.smb_path || app.app_root_path).replace(/^(\\\\[^\\]+).*$/, '$1')
-      const { spawnSync } = require('child_process')
-      spawnSync('net', ['use', unc, `/user:${app.server_user}`, app.server_password], { stdio: 'pipe' })
-    }
+    // RDP-Assisted: deploy to UNC network path; authenticate the share first
+    authShare(app)
+    const reauth = () => authShare(app)
     for (const f of selected) {
       try {
         let dest
@@ -532,15 +577,15 @@ async function executeDeploy({ patchId, fileIds, restartTomcat }) {
             await extract(f.local_path, extractedDir)
           }
           const rdpRoot = app.smb_path || app.app_root_path
-          const deployed = deployGiasSMB(extractedDir, rdpRoot)
-          dest = `${rdpRoot} (${deployed.length} files)`
-          logDeployment({ patchId, patchFileId: f.id, appId: patch.app_id, action: 'deploy-gias', status: 'success', detail: dest })
+          const r = giasToShare(f, extractedDir, rdpRoot, reauth)
+          dest = r.dest
+          logDeployment({ patchId, patchFileId: f.id, appId: patch.app_id, action: 'deploy-gias', status: 'success', detail: r.skipped.length ? `${dest}: ${r.skipped.join(', ')}` : dest })
         } else if (f.file_type === 'props_merge' || f.file_type === 'xml_merge') {
           const { appliedTo } = await autoMerge(f.id)
           dest = `merged into ${appliedTo} file(s)`
         } else {
           dest = resolveDestSMB(f, app)
-          backupAndCopySMB(f.local_path, dest)
+          backupAndCopySMB(f.local_path, dest, reauth)
           logDeployment({ patchId, patchFileId: f.id, appId: patch.app_id, action: 'deploy', status: 'success', detail: dest })
         }
         if (f.file_type !== 'props_merge' && f.file_type !== 'xml_merge') {
@@ -568,9 +613,9 @@ async function executeDeploy({ patchId, fileIds, restartTomcat }) {
             await extract(f.local_path, extractedDir)
           }
           const smbRoot = app.smb_path || app.app_root_path
-          const deployed = deployGiasSMB(extractedDir, smbRoot)
-          dest = `${smbRoot} (${deployed.length} files)`
-          logDeployment({ patchId, patchFileId: f.id, appId: patch.app_id, action: 'deploy-gias', status: 'success', detail: dest })
+          const r = giasToShare(f, extractedDir, smbRoot, () => authShare(app))
+          dest = r.dest
+          logDeployment({ patchId, patchFileId: f.id, appId: patch.app_id, action: 'deploy-gias', status: 'success', detail: r.skipped.length ? `${dest}: ${r.skipped.join(', ')}` : dest })
 
         } else if (f.file_type === 'props_merge' || f.file_type === 'xml_merge') {
           const { appliedTo } = await autoMerge(f.id)

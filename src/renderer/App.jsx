@@ -118,14 +118,19 @@ export default function App() {
 
     const appIds = dueApps.map(a => a.id)
 
-    // Get the earliest latest-patch-date across due apps as sinceDate
+    // Earliest latest-patch-date across due apps, minus a 2-day overlap. The overlap re-scans recent
+    // emails so one that failed to import earlier (e.g. share unreachable) is picked up even though a
+    // later email already succeeded; emails already imported are skipped by entry id.
     const dateResults = await Promise.all(
       appIds.map(id => window.api.invoke('app:latest-patch-date', { appId: id }).catch(() => ({ date: null })))
     )
     const dates    = dateResults.map(r => r.date).filter(Boolean)
-    const sinceDate = dates.length > 0
-      ? dates.reduce((min, d) => d < min ? d : min).slice(0, 10)
-      : (() => { const d = new Date(); d.setDate(d.getDate() - 7); return d.toISOString().slice(0, 10) })()
+    const sinceDate = (() => {
+      const base = dates.length > 0 ? dates.reduce((min, d) => d < min ? d : min).slice(0, 10) : null
+      const d = base ? new Date(`${base}T00:00:00Z`) : new Date()
+      d.setUTCDate(d.getUTCDate() - (base ? 2 : 7))
+      return d.toISOString().slice(0, 10)
+    })()
     const toDate   = new Date().toISOString().slice(0, 10)
 
     setFetchState({ running: true, result: null, error: null, appIds, isAutoFetch: true })

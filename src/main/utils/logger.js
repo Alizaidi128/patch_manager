@@ -1,7 +1,16 @@
 const fs = require('fs')
 const path = require('path')
 
-const LOG_DIR  = path.join(__dirname, '../../../logs')
+// The installed app lives inside a read-only app.asar, so its logs go to the user data folder instead.
+function resolveLogDir() {
+  try {
+    const { app } = require('electron')
+    if (app && app.isPackaged) return path.join(app.getPath('userData'), 'logs')
+  } catch {}
+  return path.join(__dirname, '../../../logs')
+}
+
+const LOG_DIR  = resolveLogDir()
 const LOG_FILE = path.join(LOG_DIR, 'app.log')
 const MAX_BYTES = 10 * 1024 * 1024 // 10 MB rotate
 

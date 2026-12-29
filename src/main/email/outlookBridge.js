@@ -91,7 +91,7 @@ async function getFolders() {
 }
 
 // Fetch emails from a folder. folderPath = "StoreName/Folder/Sub/..."
-async function getEmails(folderPath, sinceDate, toDate, maxEmails = 100) {
+async function getEmails(folderPath, sinceDate, toDate, maxEmails = 300) {
   log.info(`[outlook] getEmails folder="${folderPath}"  since=${sinceDate}  to=${toDate || '(none)'}  max=${maxEmails}`)
   const args = ['-FolderPath', folderPath, '-SinceDate', sinceDate, '-MaxEmails', String(maxEmails)]
   if (toDate) args.push('-ToDate', toDate)
@@ -116,11 +116,25 @@ async function getEmails(folderPath, sinceDate, toDate, maxEmails = 100) {
 
 // Save one attachment to disk
 async function saveAttachment(entryId, attachmentIndex, savePath) {
-  await runPs('Save-Attachment.ps1', [
-    '-EntryId', entryId,
-    '-AttachmentIndex', String(attachmentIndex),
-    '-SavePath', savePath
-  ])
+  let lastErr
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await runPs('Save-Attachment.ps1', [
+        '-EntryId', entryId,
+        '-AttachmentIndex', String(attachmentIndex),
+        '-SavePath', savePath
+      ])
+      // Confirm the file really landed — never trust the script's own "SAVED" when the target is a share
+      if (!fs.existsSync(savePath)) throw new Error(`Attachment was not written to ${savePath}`)
+      return
+    } catch (e) {
+      lastErr = e
+      if (e.code === 'OUTLOOK_NOT_RUNNING' || attempt === 3) break
+      log.warn(`[outlook] saveAttachment attempt ${attempt} failed for ${path.basename(savePath)}: ${e.message} — retrying`)
+      await new Promise(r => setTimeout(r, 1500 * attempt))
+    }
+  }
+  throw lastErr
 }
 
 module.exports = { checkRunning, getFolders, getEmails, saveAttachment }
